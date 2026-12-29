@@ -1173,11 +1173,118 @@ static inline void nerd_sha_ll_fill_text_block_sha256_double()
     reg_addr_buf[15] = 0x00000100;
 }
 
+// One double SHA-256 of an 80 byte header on the SHA engine. The result is left
+// in the text registers.
+//
+// Measured on an ESP32-D0WD-V3 at 240 MHz, one nonce costs about 520 CPU cycles:
+// ~185 for the 40 text register writes, ~240 for the three waits on the engine,
+// ~85 for the five command writes and ~25 for reading the result. A single read
+// of the busy flag takes ~24 cycles, so polling it overshoots the real end of a
+// block by a good part of a poll. The faster variants are:
+// The only knob is `spin`: a short delay loop run before the busy flag is polled,
+// so that the first poll lands just after the engine finished instead of just
+// before. The flag is still checked, so a wrong value can only cost speed.
+// nerd_sha_hw_selftest() times the candidates on this very chip and keeps the best.
+// Shortcuts that were tried and dropped:
+//  - leaving words in the text registers between blocks: the engine overwrites them
+//  - skipping the poll after LOAD: passed the self test on one boot, failed on the next
+//  - a fixed delay with no poll at all: needs ~94 cycles, the polled wait takes ~80
+static uint32_t s_hw_sha_spin = 0;
+
+static inline __attribute__((always_inline)) void nerd_sha_hw_wait_block(const uint32_t spin)
+{
+  for (uint32_t i = spin; i; --i)
+    __asm__ __volatile__("nop");
+  nerd_sha_hal_wait_idle();
+}
+
+static inline __attribute__((always_inline)) void nerd_sha_hw_double_hash(const uint8_t* sha_buffer, uint32_t nonce, const uint32_t spin)
+{
+  nerd_sha_ll_fill_text_block_sha256(sha_buffer);
+  sha_ll_start_block(SHA2_256);
+
+  nerd_sha_hw_wait_block(spin);
+  nerd_sha_ll_fill_text_block_sha256_upper(sha_buffer+64, nonce);
+  sha_ll_continue_block(SHA2_256);
+
+  nerd_sha_hw_wait_block(spin);
+  sha_ll_load(SHA2_256);
+
+  nerd_sha_hal_wait_idle();
+  nerd_sha_ll_fill_text_block_sha256_double();
+  sha_ll_start_block(SHA2_256);
+
+  nerd_sha_hw_wait_block(spin);
+  sha_ll_load(SHA2_256);
+}
+
+// True when (mode, spin) gives the reference digests for `count` different headers
+static bool nerd_sha_hw_check(uint8_t* buf, uint32_t spin, uint32_t count, uint32_t seed)
+{
+  for (uint32_t i = 0; i < count; ++i)
+  {
+    uint32_t nonce = (i + seed) * 0x01000193u + 7u;
+    uint32_t ref[8], got[8];
+    nerd_sha_hw_double_hash(buf, nonce, 0);
+    nerd_sha_ll_read_digest(ref);
+    nerd_sha_hw_double_hash(buf, nonce, spin);
+    nerd_sha_ll_read_digest(got);
+    if (memcmp(ref, got, sizeof(ref)) != 0)
+      return false;
+    buf[i & 63] ^= (uint8_t)(i + seed + 1);   // vary the first block too
+  }
+  return true;
+}
+
+// Average CPU cycles of one double hash (samples hit by a core migration are dropped)
+static uint32_t nerd_sha_hw_time(uint8_t* buf, uint32_t spin)
+{
+  const int N = 4000;
+  uint32_t sum = 0;
+  for (int i = 0; i < N; ++i)
+  {
+    uint32_t c0 = xthal_get_ccount();
+    nerd_sha_hw_double_hash(buf, i, spin);
+    uint32_t d = xthal_get_ccount() - c0;
+    if (d > 5000) { --i; continue; }
+    sum += d;
+  }
+  return sum / N;
+}
+
+// Picks the fastest variant whose digests match the reference sequence
+static void nerd_sha_hw_selftest()
+{
+  uint8_t buf[128];
+  for (int i = 0; i < 128; ++i) buf[i] = (uint8_t)(i * 37 + 11);
+  s_hw_sha_spin = 0;
+
+  esp_sha_lock_engine(SHA2_256);
+  // Time every pre-poll delay and keep the fastest (two passes, to average out noise)
+  const uint32_t MAX_SPIN = 16;
+  uint32_t best_spin = 0, best_t = 0xFFFFFFFF, t0 = 0;
+  for (uint32_t sp = 0; sp <= MAX_SPIN; ++sp)
+  {
+    uint32_t t = (nerd_sha_hw_time(buf, sp) + nerd_sha_hw_time(buf, sp)) / 2;
+    if (sp == 0) t0 = t;
+    if (t < best_t) { best_t = t; best_spin = sp; }
+  }
+  // Still polled, so this can not fail unless something is badly wrong
+  bool verified = nerd_sha_hw_check(buf, best_spin, 8192, 12345);
+  Serial.printf("[MINER] HW SHA calibration: cycles/hash %u with plain polling, %u with pre-poll spin %u, verify %s\n",
+                t0, best_t, best_spin, verified ? "ok" : "FAILED");
+  if (verified && best_t + best_t / 100 < t0)
+    s_hw_sha_spin = best_spin;
+  esp_sha_unlock_engine(SHA2_256);
+}
+
 void minerWorkerHw(void * task_id)
 {
   unsigned int miner_id = (uint32_t)task_id;
   Serial.printf("[MINER] %d Started minerWorkerHwEsp32D Task!\n", miner_id);
   nerd_sha_detect_direct_read();
+  nerd_sha_hw_selftest();
+  Serial.printf("[MINER] HW SHA pre-poll spin: %u\n", s_hw_sha_spin);
 
   std::shared_ptr<JobRequest> job;
   std::shared_ptr<JobResult> result;
@@ -1212,30 +1319,10 @@ void minerWorkerHw(void * task_id)
       memcpy(sha_buffer, job->sha_buffer, 80);
 
       esp_sha_lock_engine(SHA2_256);
+      const uint32_t hwSpin = s_hw_sha_spin;
       for (uint32_t n = 0; n < job->nonce_count; ++n)
       {
-        //((uint32_t*)(sha_buffer+64+12))[0] = __builtin_bswap32(job->nonce_start+n);
-
-        //sha_hal_hash_block(SHA2_256, s_test_buffer, 64/4, true);
-        //nerd_sha_hal_wait_idle();
-        nerd_sha_ll_fill_text_block_sha256(sha_buffer);
-        sha_ll_start_block(SHA2_256);
-
-        //sha_hal_hash_block(SHA2_256, s_test_buffer+64, 64/4, false);
-        nerd_sha_hal_wait_idle();
-        nerd_sha_ll_fill_text_block_sha256_upper(sha_buffer+64, job->nonce_start+n);
-        sha_ll_continue_block(SHA2_256);
-
-        nerd_sha_hal_wait_idle();
-        sha_ll_load(SHA2_256);
-
-        //sha_hal_hash_block(SHA2_256, interResult, 64/4, true);
-        nerd_sha_hal_wait_idle();
-        nerd_sha_ll_fill_text_block_sha256_double();
-        sha_ll_start_block(SHA2_256);
-
-        nerd_sha_hal_wait_idle();
-        sha_ll_load(SHA2_256);
+        nerd_sha_hw_double_hash(sha_buffer, job->nonce_start+n, hwSpin);
         if (nerd_sha_ll_read_digest_swap_if(hash))
         {
           //~5 per second

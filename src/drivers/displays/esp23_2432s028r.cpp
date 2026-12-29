@@ -344,7 +344,7 @@ static void ptGoldBlock(TFT_eSPI &g, int bx) {
   // Bitcoin sign: a bold B with two short strokes sticking out above and below
   g.drawString("B", bx + 7, 16, 2);
   g.drawString("B", bx + 8, 16, 2);
-  for (int x = bx + 10; x <= bx + 13; x += 3) {
+  for (int x = bx + 8; x <= bx + 11; x += 3) {
     g.drawFastVLine(x, 16, 3, TFT_BLACK);
     g.drawFastVLine(x, 30, 3, TFT_BLACK);
   }

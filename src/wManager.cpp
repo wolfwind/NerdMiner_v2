@@ -213,6 +213,23 @@ void init_WifiManager()
     // Text box (Number) - 7 characters maximum
     WiFiManagerParameter port_text_box_num("Poolport", "Pool port", convertedValue, 7);
 
+    // Failover pools (leave url empty to disable a slot)
+    char bk1Port[7], bk2Port[7];
+    snprintf(bk1Port, sizeof(bk1Port), "%d", Settings.PoolPortBk[0]);
+    snprintf(bk2Port, sizeof(bk2Port), "%d", Settings.PoolPortBk[1]);
+    WiFiManagerParameter bk1_url_box("PoolurlBk1", "Backup pool 1 url", Settings.PoolAddressBk[0].c_str(), 80);
+    WiFiManagerParameter bk1_port_box("PoolportBk1", "Backup pool 1 port", bk1Port, 7);
+    WiFiManagerParameter bk2_url_box("PoolurlBk2", "Backup pool 2 url", Settings.PoolAddressBk[1].c_str(), 80);
+    WiFiManagerParameter bk2_port_box("PoolportBk2", "Backup pool 2 port", bk2Port, 7);
+    auto readBackupPools = [&]() {
+        Settings.PoolAddressBk[0] = bk1_url_box.getValue();
+        Settings.PoolAddressBk[0].trim();
+        Settings.PoolPortBk[0] = atoi(bk1_port_box.getValue());
+        Settings.PoolAddressBk[1] = bk2_url_box.getValue();
+        Settings.PoolAddressBk[1].trim();
+        Settings.PoolPortBk[1] = atoi(bk2_port_box.getValue());
+    };
+
     // Text box (String) - 80 characters maximum
     //WiFiManagerParameter password_text_box("Poolpassword", "Pool password (Optional)", Settings.PoolPassword, 80);
 
@@ -238,6 +255,10 @@ void init_WifiManager()
   // Add all defined parameters
   wm.addParameter(&pool_text_box);
   wm.addParameter(&port_text_box_num);
+  wm.addParameter(&bk1_url_box);
+  wm.addParameter(&bk1_port_box);
+  wm.addParameter(&bk2_url_box);
+  wm.addParameter(&bk2_port_box);
   wm.addParameter(&password_text_box);
   wm.addParameter(&addr_text_box);
   wm.addParameter(&time_text_box_num);
@@ -276,6 +297,7 @@ void init_WifiManager()
             Serial.println("failed to connect and hit timeout");
             Settings.PoolAddress = pool_text_box.getValue();
             Settings.PoolPort = atoi(port_text_box_num.getValue());
+            readBackupPools();
             strncpy(Settings.PoolPassword, password_text_box.getValue(), sizeof(Settings.PoolPassword));
             strncpy(Settings.BtcWallet, addr_text_box.getValue(), sizeof(Settings.BtcWallet));
             Settings.Timezone = atoi(time_text_box_num.getValue());
@@ -309,6 +331,7 @@ void init_WifiManager()
                 // Save new config            
                 Settings.PoolAddress = pool_text_box.getValue();
                 Settings.PoolPort = atoi(port_text_box_num.getValue());
+                readBackupPools();
                 strncpy(Settings.PoolPassword, password_text_box.getValue(), sizeof(Settings.PoolPassword));
                 strncpy(Settings.BtcWallet, addr_text_box.getValue(), sizeof(Settings.BtcWallet));
                 Settings.Timezone = atoi(time_text_box_num.getValue());
@@ -346,6 +369,7 @@ void init_WifiManager()
 
         //Convert the number value
         Settings.PoolPort = atoi(port_text_box_num.getValue());
+        readBackupPools();
         Serial.print("portNumber: ");
         Serial.println(Settings.PoolPort);
 
@@ -388,6 +412,7 @@ void init_WifiManager()
 
     //Convert the number value
     Settings.PoolPort = atoi(port_text_box_num.getValue());
+    readBackupPools();
     Serial.print("portNumber: ");
     Serial.println(Settings.PoolPort);
 

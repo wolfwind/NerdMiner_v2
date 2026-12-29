@@ -406,26 +406,32 @@ coin_data getCoinData(unsigned long mElapsed)
 }
 
 String getPoolAPIUrl(void) {
+    //Use the pool we are really connected to (could be a failover pool)
+    String poolAddress = getActivePoolAddress();
+    int poolPort = getActivePoolPort();
     poolAPIUrl = String(getPublicPool);
-    if (Settings.PoolAddress == "public-pool.io") {
+    if (poolAddress == "public-pool.io") {
         poolAPIUrl = "https://public-pool.io:40557/api/client/";
     } 
     else {
-        if (Settings.PoolAddress == "pool.nerdminers.org") {
+        if (poolAddress == "pool.nerdminers.org") {
             poolAPIUrl = "https://pool.nerdminers.org/users/";
         }
+        else if (poolAddress == "solo.ckpool.org") {
+            poolAPIUrl = "https://solo.ckpool.org/users/";
+        }
         else {
-            switch (Settings.PoolPort) {
+            switch (poolPort) {
                 case 3333:
-                    if (Settings.PoolAddress == "pool.sethforprivacy.com")
+                    if (poolAddress == "pool.sethforprivacy.com")
                         poolAPIUrl = "https://pool.sethforprivacy.com/api/client/";
-                    if (Settings.PoolAddress == "pool.solomining.de")
+                    if (poolAddress == "pool.solomining.de")
                         poolAPIUrl = "https://pool.solomining.de/api/client/";
                     // Add more cases for other addresses with port 3333 if needed
                     break;
                 case 2018:
                     // Local instance of public-pool.io on Umbrel or Start9
-                    poolAPIUrl = "http://" + Settings.PoolAddress + ":2019/api/client/";
+                    poolAPIUrl = "http://" + poolAddress + ":2019/api/client/";
                     break;
                 default:
                     poolAPIUrl = String(getPublicPool);
@@ -448,6 +454,7 @@ pool_data getPoolData(void){
           // Serial.println(btcWallet);
           if (btcWallet.indexOf(".")>0) btcWallet = btcWallet.substring(0,btcWallet.indexOf("."));
 #ifdef SCREEN_WORKERS_ENABLE
+          poolAPIUrl = getPoolAPIUrl(); //Active pool can change on failover
           Serial.println("Pool API : " + poolAPIUrl+btcWallet);
           http.begin(poolAPIUrl+btcWallet);
 #else
@@ -462,6 +469,10 @@ pool_data getPoolData(void){
               filter["workersCount"] = true;
               filter["workers"][0]["sessionId"] = true;
               filter["workers"][0]["hashRate"] = true;
+              // ckpool style API (pool.nerdminers.org, solo.ckpool.org)
+              filter["hashrate1m"] = true;
+              filter["bestever"] = true;
+              filter["worker"][0]["workername"] = true;
               StaticJsonDocument<2048> doc;
               deserializeJson(doc, payload, DeserializationOption::Filter(filter));
               //Serial.println(serializeJsonPretty(doc, Serial));
@@ -485,6 +496,15 @@ pool_data getPoolData(void){
               suffix_string(temp, best_diff_string, 16, 0);
               pData.bestDifficulty = String(best_diff_string);
               }
+              if (doc.containsKey("hashrate1m")) {
+                // ckpool style answer: hashrate is already a suffixed string ("350K")
+                pData.workersCount = doc["worker"].as<JsonArray>().size();
+                pData.workersHash = doc["hashrate1m"].as<String>();
+                char best_ever_string[16] = {0};
+                suffix_string(doc["bestever"].as<double>(), best_ever_string, 16, 0);
+                pData.bestDifficulty = String(best_ever_string);
+              }
+              Serial.printf("Pool data -> workers: %d, hashrate: %s, best diff: %s\n", pData.workersCount, pData.workersHash.c_str(), pData.bestDifficulty.c_str());
               doc.clear();
               mPoolUpdate = millis();
               Serial.println("\n####### Pool Data OK!");               

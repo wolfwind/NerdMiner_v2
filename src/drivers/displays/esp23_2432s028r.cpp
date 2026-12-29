@@ -15,6 +15,8 @@
 #include "rotation.h"
 #include "drivers/storage/nvMemory.h"
 #include "drivers/storage/storage.h"
+#include <WiFi.h>
+#include "mining.h"
 
 #define WIDTH 130 //320
 #define HEIGHT 170 
@@ -60,7 +62,13 @@ void esp32_2432S028R_Init(void)
      // Serial.println(Settings.invertColors);  
       invertColors = Settings.invertColors;           
     }  
+#ifdef ESP32_2432S028_2USB
+  // This panel needs colour inversion ON to show true colours; the
+  // "invert colors" setting flips that default.
+  tft.invertDisplay(!invertColors);
+#else
   tft.invertDisplay(invertColors);
+#endif
   tft.setRotation(1);    
   tft.setSwapBytes(true); // Swap the colour byte order when rendering
   if (invertColors) {
@@ -209,83 +217,352 @@ void printPoolData(){
 
 
 
+// ---------------- Plain text main screen ----------------
+// Black background, text drawn straight to the panel (no sprites, no images).
+#define PT_BG     TFT_BLACK
+#define PT_LABEL  0x9CD3
+#define PT_VALUE  TFT_WHITE
+#define PT_OK     TFT_GREEN
+#define PT_BAD    0xFB2C
+#define PT_BAR_H  22
+#define PT_REFRESH_ms     1000   // full repaint period; state changes repaint at once
+#define PT_LOG_ms        30000   // period of the serial summary line
+#define PT_POOLRETRY_ms 120000   // retry period for the pool stats HTTPS call
+// Section colours
+#define PT_C_MINE 0x07FF   // cyan   - mining stats
+#define PT_C_WIFI 0xFC9F   // pink   - WiFi
+#define PT_C_POOL 0xFD20   // orange - pool
+#define PT_C_STAT 0xFFE0   // yellow - pool stats
+#define PT_C_HASH 0xFFE0   // yellow - hashrate
+#define PT_C_DIM  0x7BEF   // grey
+
+static void ptLabel(const char *txt, int x, int y, uint16_t color = PT_LABEL) {
+  tft.setTextPadding(0);
+  tft.setTextColor(color, PT_BG);
+  tft.drawString(txt, x, y, 2);
+}
+
+// Value text; padW clears the leftovers of a previous longer value
+static void ptValue(const String &txt, int x, int y, int padW, uint16_t color = PT_VALUE) {
+  tft.setTextColor(color, PT_BG);
+  tft.setTextPadding(padW);
+  tft.drawString(txt, x, y, 2);
+}
+
+// Small drawn face (the built-in fonts have no smiley glyphs).
+// mood: 0 = sad, 1 = neutral, 2 = happy
+static void ptFace(TFT_eSPI &tft, int cx, int cy, int r, int mood, uint16_t color) {
+  tft.fillCircle(cx, cy, r, color);
+  tft.drawCircle(cx, cy, r, TFT_BLACK);
+  int ex = r / 3 + 1;            // eye offset from centre
+  int es = r >= 8 ? 2 : 1;       // eye width
+  tft.fillRect(cx - ex - es + 1, cy - r / 3 - 1, es, es + 1, TFT_BLACK);
+  tft.fillRect(cx + ex,          cy - r / 3 - 1, es, es + 1, TFT_BLACK);
+  int m = r / 2 + 1;             // mouth half width
+  int h = r / 4 + 1;             // mouth curve depth
+  for (int dx = -m; dx <= m; dx++) {
+    int curve = h * (m * m - dx * dx) / (m * m);
+    int y = cy + r / 4;
+    if (mood == 2) y += curve;          // corners up
+    else if (mood == 0) y += h - curve; // corners down
+    else y += h / 2;
+    tft.drawPixel(cx + dx, y, TFT_BLACK);
+    if (r >= 8) tft.drawPixel(cx + dx, y + 1, TFT_BLACK);
+  }
+}
+
+// ---- Little miner animation, right of the hashrate ----
+// A smiley swings a pickaxe at a gold block; sparkles fly on every hit.
+// Drawn in a small sprite so it does not flicker.
+#define PT_ANIM_X 236
+#define PT_ANIM_Y 24
+#define PT_ANIM_W 82
+#define PT_ANIM_H 38
+static bool ptAnimMining = false;
+
+static void ptSparkle(TFT_eSPI &g, int x, int y, int r, uint16_t color) {
+  g.drawFastHLine(x - r, y, 2 * r + 1, color);
+  g.drawFastVLine(x, y - r, 2 * r + 1, color);
+}
+
+// Bear colours
+#define PT_BEAR      0xC46A   // fur
+#define PT_BEAR_DARK 0x8AA5   // ears
+#define PT_BEAR_PALE 0xFF37   // muzzle, inner ear
+
+// Bear head that can be drawn at any rotation (degrees clockwise).
+// eyes: 0 = open, 1 = closed (blink / sleep), 2 = happy ^ ^, 3 = squeezed > <
+static void ptBear(TFT_eSPI &g, int cx, int cy, int r, float deg, int eyes) {
+  float a = deg * 0.0174533f;
+  float co = cosf(a), si = sinf(a);
+  // local (x right, y down) -> sprite coordinates
+  #define BX(lx, ly) (cx + (int)lroundf((lx) * co - (ly) * si))
+  #define BY(lx, ly) (cy + (int)lroundf((lx) * si + (ly) * co))
+  int er = r * 4 / 10 + 1;
+  float ex = r * 0.72f, ey = -r * 0.72f;
+  g.fillCircle(BX(-ex, ey), BY(-ex, ey), er, PT_BEAR_DARK);
+  g.fillCircle(BX( ex, ey), BY( ex, ey), er, PT_BEAR_DARK);
+  g.fillCircle(BX(-ex, ey), BY(-ex, ey), er - 2, PT_BEAR_PALE);
+  g.fillCircle(BX( ex, ey), BY( ex, ey), er - 2, PT_BEAR_PALE);
+  g.fillCircle(cx, cy, r, PT_BEAR);
+  // muzzle with nose
+  float my = r * 0.38f;
+  g.fillCircle(BX(0, my), BY(0, my), r * 45 / 100 + 1, PT_BEAR_PALE);
+  g.fillCircle(BX(0, my - 1.5f), BY(0, my - 1.5f), 1, TFT_BLACK);
+  g.drawLine(BX(0, my), BY(0, my), BX(0, my + 2.5f), BY(0, my + 2.5f), TFT_BLACK);
+  // eyes
+  float eyx = r * 0.42f, eyy = -r * 0.22f;
+  for (int side = -1; side <= 1; side += 2) {
+    float x = side * eyx;
+    switch (eyes) {
+      case 1: // closed
+        g.drawLine(BX(x - 2, eyy), BY(x - 2, eyy), BX(x + 2, eyy), BY(x + 2, eyy), TFT_BLACK);
+        break;
+      case 2: // happy ^
+        g.drawLine(BX(x - 2, eyy + 1), BY(x - 2, eyy + 1), BX(x, eyy - 1.5f), BY(x, eyy - 1.5f), TFT_BLACK);
+        g.drawLine(BX(x + 2, eyy + 1), BY(x + 2, eyy + 1), BX(x, eyy - 1.5f), BY(x, eyy - 1.5f), TFT_BLACK);
+        break;
+      case 3: // squeezed > <
+        g.drawLine(BX(x - side * 2, eyy - 2), BY(x - side * 2, eyy - 2), BX(x + side * 1.5f, eyy), BY(x + side * 1.5f, eyy), TFT_BLACK);
+        g.drawLine(BX(x - side * 2, eyy + 2), BY(x - side * 2, eyy + 2), BX(x + side * 1.5f, eyy), BY(x + side * 1.5f, eyy), TFT_BLACK);
+        break;
+      default: // open
+        g.fillCircle(BX(x, eyy), BY(x, eyy), 1, TFT_BLACK);
+        break;
+    }
+  }
+  #undef BX
+  #undef BY
+}
+
+static void ptGoldBlock(TFT_eSPI &g, int bx) {
+  g.fillRoundRect(bx, 13, 22, 22, 5, 0xFD20);
+  g.drawRoundRect(bx, 13, 22, 22, 5, 0xFFE0);
+  g.setTextDatum(TL_DATUM);
+  g.setTextPadding(0);
+  g.setTextColor(TFT_BLACK);
+  g.drawString("B", bx + 7, 16, 2);
+}
+
+static void ptHitSparkles(TFT_eSPI &g, int stage) {
+  if (stage == 0) {
+    ptSparkle(g, 52, 8, 2, 0xFFE0);
+    ptSparkle(g, 62, 5, 1, 0xFC9F);
+    ptSparkle(g, 44, 11, 1, 0x07FF);
+  } else if (stage == 1) {
+    ptSparkle(g, 50, 4, 3, 0xFFE0);
+    ptSparkle(g, 66, 3, 2, 0xFC9F);
+    ptSparkle(g, 40, 6, 2, 0x07FF);
+    ptSparkle(g, 78, 7, 1, TFT_WHITE);
+  } else {
+    g.drawPixel(48, 1, 0xFFE0);
+    g.drawPixel(70, 1, 0xFC9F);
+    g.drawPixel(36, 3, 0x07FF);
+  }
+}
+
+// 40 frame loop at ~5 fps:
+//   0..23  the bear swings a pickaxe at the gold block (3 swings), blinking now and then
+//   24..31 it rolls over to the block and bumps it
+//   32..39 it rolls back home
+static void ptDrawAnim() {
+  static TFT_eSprite spr(&tft);
+  static bool made = false;
+  static uint8_t f = 0;
+  if (!made) {
+    spr.setColorDepth(16);
+    made = (spr.createSprite(PT_ANIM_W, PT_ANIM_H) != nullptr);
+    if (!made) return;
+  }
+  spr.fillSprite(PT_BG);
+  const int homeX = 15, bearY = 25, bearR = 10, blockX = 58;
+
+  if (!ptAnimMining) {
+    // Nothing to mine: the bear takes a nap
+    ptBear(spr, homeX, bearY, bearR, 0, 1);
+    spr.setTextDatum(TL_DATUM);
+    spr.setTextPadding(0);
+    spr.setTextColor(PT_C_DIM, PT_BG);
+    spr.drawString((f / 3) % 2 ? "z Z z" : "  z Z", 32, 2, 2);
+    f++;
+    spr.pushSprite(PT_ANIM_X, PT_ANIM_Y);
+    return;
+  }
+
+  uint8_t fr = f % 40;
+  f = (f + 1) % 40;
+
+  if (fr < 24) {
+    // ---- Mining with the pickaxe ----
+    static const int8_t swing[8] = { -35, -35, 0, 45, 82, 82, 45, 0 };
+    uint8_t sw = fr % 8;
+    ptGoldBlock(spr, blockX + (sw == 4 ? 2 : 0));
+    const int px = 25, py = 26, len = 22;
+    float a = swing[sw] * 0.0174533f;
+    float sx = sinf(a), cx = cosf(a);
+    int tx = px + (int)(len * sx), ty = py - (int)(len * cx);
+    spr.drawLine(px, py, tx, ty, 0xA2A5);
+    spr.drawLine(px + 1, py, tx + 1, ty, 0xA2A5);
+    int hx = (int)(6 * cx), hy = (int)(6 * sx);
+    for (int o = -1; o <= 1; o++)
+      spr.drawLine(tx - hx + o, ty - hy, tx + hx + o, ty + hy, 0xDEFB);
+    // squeeze the eyes on impact, blink once per loop, otherwise look happy
+    int eyes = (sw == 4 || sw == 5) ? 3 : (fr == 9 ? 1 : 2);
+    ptBear(spr, homeX, bearY, bearR, 0, eyes);
+    if (sw == 4) ptHitSparkles(spr, 0);
+    else if (sw == 5) ptHitSparkles(spr, 1);
+    else if (sw == 6) ptHitSparkles(spr, 2);
+  } else {
+    // ---- Rolling to the block and back ----
+    uint8_t r = fr - 24;                    // 0..15
+    uint8_t step = r < 8 ? r : 15 - r;      // 0..7..0
+    int travel = blockX - bearR - 2 - homeX; // stops just short of the block
+    int x = homeX + travel * step / 7;
+    float deg = 360.0f * step / 7;
+    bool bump = (r == 7 || r == 8);
+    ptGoldBlock(spr, blockX + (bump ? 2 : 0));
+    ptBear(spr, x, bearY, bearR, deg, bump ? 3 : (step == 0 ? 2 : 0));
+    if (r == 7) ptHitSparkles(spr, 0);
+    else if (r == 8) ptHitSparkles(spr, 1);
+    else if (r == 9) ptHitSparkles(spr, 2);
+  }
+  spr.pushSprite(PT_ANIM_X, PT_ANIM_Y);
+}
+
 void esp32_2432S028R_MinerScreen(unsigned long mElapsed)
 {
   mining_data data = getMiningData(mElapsed);
 
-  printPoolData();
+  // Pool statistics come from an HTTPS call (a TLS handshake costs seconds of CPU).
+  // getPoolData() caches a good answer for UPDATE_POOL_min; failures are retried slowly.
+  static unsigned long lastPoolTry = 0;
+  static String poolStats = "n/a";
+  static int lastPoolIdx = -1;
+  int poolIdx = getActivePoolIndex();
+  if (poolIdx != lastPoolIdx) { lastPoolTry = 0; poolStats = "n/a"; } // failover: ask the new pool
+  if (lastPoolTry == 0 || millis() - lastPoolTry > PT_POOLRETRY_ms) {
+    pData = getPoolData();
+    lastPoolTry = millis() | 1;
+    if (pData.bestDifficulty != "P")
+      poolStats = "workers " + String(pData.workersCount) + "   " + pData.workersHash + "   best " + pData.bestDifficulty;
+  }
 
-  if (hasChangedScreen) tft.pushImage(0, 0, initWidth, initHeight, MinerScreen);
-    
-  hasChangedScreen = false; 
- 
-  int wdtOffset = 190;
-  // Recreate sprite to the right side of the screen
-  createBackgroundSprite(WIDTH-5, HEIGHT-7);
-  //Print background screen    
-  background.pushImage(-190, 0, MinerWidth, MinerHeight, MinerScreen);
-  
-  // Total hashes
-  render.setFontSize(18);
-  render.rdrawString(data.totalMHashes.c_str(), 268-wdtOffset, 138, TFT_BLACK);
+  // ---- System state ----
+  bool wifiOk = (WiFi.status() == WL_CONNECTED);
+  bool poolOk = wifiOk && isPoolConnected();
+  int state;
+  const char *stateTxt;
+  uint16_t stateBg, stateFg;
+  if (!wifiOk) {
+    state = 0; stateTxt = "NO WIFI"; stateBg = TFT_RED;       stateFg = TFT_WHITE;
+  } else if (!poolOk && poolSwitchedRecently(15000)) {
+    state = 1; stateTxt = "POOL SWITCH"; stateBg = TFT_ORANGE;    stateFg = TFT_BLACK;
+  } else if (!poolOk) {
+    state = 2; stateTxt = "POOL CONNECT"; stateBg = TFT_ORANGE;    stateFg = TFT_BLACK;
+  } else if (!isPoolSubscribed() || data.currentHashRate.toFloat() <= 0) {
+    state = 3; stateTxt = "WAITING JOB"; stateBg = TFT_YELLOW;    stateFg = TFT_BLACK;
+  } else {
+    state = 4; stateTxt = "MINING"; stateBg = TFT_DARKGREEN; stateFg = TFT_WHITE;
+  }
 
-  // Block templates
-  render.setFontSize(18);
-  render.setAlignment(Align::TopLeft);
-  render.drawString(data.templates.c_str(), 189-wdtOffset, 20, 0xDEDB);
-  // Best diff
-  render.drawString(data.bestDiff.c_str(), 189-wdtOffset, 48, 0xDEDB);
-  // 32Bit shares
-  render.setFontSize(18);
-  render.drawString(data.completedShares.c_str(), 189-wdtOffset, 76, 0xDEDB);
-  // Hores
-  render.setFontSize(14);
-  render.rdrawString(data.timeMining.c_str(), 315-wdtOffset, 104, 0xDEDB);
+  static int lastState = -1;
+  static unsigned long lastPaint = 0;
 
-  // Valid Blocks
-  render.setFontSize(24);
-  render.setAlignment(Align::TopCenter);
-  render.drawString(data.valids.c_str(), 290-wdtOffset, 56, 0xDEDB);
+  // Painting takes CPU away from hashing: only do it every PT_REFRESH_ms,
+  // or straight away when the state, the pool or the screen changed.
+  bool paint = hasChangedScreen || state != lastState || poolIdx != lastPoolIdx ||
+               lastPaint == 0 || millis() - lastPaint >= PT_REFRESH_ms;
+  lastPoolIdx = poolIdx;
+  if (!paint) return;
+  lastPaint = millis() | 1;
 
-  // Print Temp
-  render.setFontSize(10);
-  render.rdrawString(data.temp.c_str(), 239-wdtOffset, 1, TFT_BLACK);
+  tft.setTextDatum(TL_DATUM);
 
-  render.setFontSize(4);
-  render.rdrawString(String(0).c_str(), 244-wdtOffset, 3, TFT_BLACK);
+  if (hasChangedScreen) {
+    // Static part: background, labels, separator
+    tft.fillScreen(PT_BG);
+    ptLabel("Shares",    4,  66, PT_C_MINE);  ptLabel("Valid blocks", 166, 66, PT_C_MINE);
+    ptLabel("Best diff", 4,  83, PT_C_MINE);  ptLabel("Templates",    166, 83, PT_C_MINE);
+    ptLabel("Total",     4, 100, PT_C_MINE);
+    ptLabel("Uptime",    4, 117, PT_C_MINE);
+    for (int x = 0; x < 320; x += 8) tft.drawFastHLine(x, 137, 4, PT_C_DIM); // dashed separator
+    ptLabel("WiFi",      4, 141, PT_C_WIFI);
+    ptLabel("Pool",      4, 175, PT_C_POOL);
+    ptLabel("Stats",     4, 209, PT_C_STAT);
+    lastState = -1;
+  }
+  hasChangedScreen = false;
 
-  // Print Hour
-  render.setFontSize(10);
-  render.rdrawString(data.currentTime.c_str(), 286-wdtOffset, 1, TFT_BLACK);
+  // ---- Status bar: state, temperature, clock ----
+  if (state != lastState) {
+    tft.fillRect(0, 0, 320, PT_BAR_H, stateBg);
+    tft.setFreeFont(FSSB9);
+    tft.setTextPadding(0);
+    tft.setTextColor(stateFg, stateBg);
+    tft.drawString(stateTxt, 30, 3, GFXFF);
+    // Happy when mining, neutral while waiting for work, sad otherwise
+    ptFace(tft, 14, 10, 8, state == 4 ? 2 : (state == 3 ? 1 : 0), 0xFFE0);
+    tft.setTextFont(2);
+    lastState = state;
+  }
+  tft.setTextDatum(TR_DATUM);
+  tft.setTextColor(stateFg, stateBg);
+  tft.setTextPadding(84);
+  tft.drawString(data.temp + " C  " + data.currentTime, 314, 3, 2);
+  tft.setTextDatum(TL_DATUM);
 
-  // Push prepared background to screen
-  background.pushSprite(190, 0);
+  // ---- Hashrate ----
+  tft.setFreeFont(FSSB18);
+  tft.setTextColor(state == 4 ? PT_C_HASH : PT_C_DIM, PT_BG);
+  tft.setTextPadding(228);
+  tft.drawString(">> " + data.currentHashRate + " KH/s", 6, 29, GFXFF);
+  tft.setTextFont(2);
+  ptAnimMining = (state == 4); // the animation itself runs from AnimateCurrentScreen
 
-  // Delete sprite to free the memory heap
-  background.deleteSprite();   
-  // printheap();
+  // ---- Mining stats ----
+  ptValue(data.completedShares, 78,  66, 84);
+  if (data.valids.toInt() > 0) ptValue(data.valids + " \\o/", 256, 66, 60, PT_C_HASH); // a block!
+  else                         ptValue(data.valids, 256, 66, 60);
+  ptValue(data.bestDiff,        78,  83, 84);
+  ptValue(data.templates,       256, 83, 60);
+  ptValue(data.totalMHashes + " MH", 78, 100, 200);
+  String upTxt = data.timeMining;          // "<days>  HH:MM:SS"
+  upTxt.replace("  ", "d ");
+  ptValue(upTxt + "  <3", 78, 117, 200);
 
-   //Serial.println("=========== Mining Display ==============") ;
-  // Create background sprite to print data at once
-  createBackgroundSprite(WIDTH-7, HEIGHT-100); // initHeight); //Background Sprite
-  //Print background screen    
-  background.pushImage(0, -90, MinerWidth, MinerHeight, MinerScreen);
+  // ---- WiFi ----
+  String ssid = WiFi.SSID();
+  if (ssid.length() > 20) ssid = ssid.substring(0, 20);
+  ptValue(ssid.length() ? ssid : String("-"), 52, 141, 146);
+  if (wifiOk) {
+    // Signal bars from RSSI
+    int rssi = WiFi.RSSI();
+    const char *bars = rssi >= -60 ? "[||||]" : rssi >= -70 ? "[|||.]" : rssi >= -80 ? "[||..]" : "[|...]";
+    uint16_t barColor = rssi >= -70 ? PT_OK : rssi >= -80 ? PT_C_POOL : PT_BAD;
+    ptValue(String(bars) + " " + String(rssi) + "dBm", 200, 141, 116, barColor);
+  } else {
+    ptValue("[x] offline", 200, 141, 116, PT_BAD);
+  }
+  ptValue(wifiOk ? WiFi.localIP().toString() : String("-"), 52, 158, 146);
+  ptFace(tft, 41, 149, 6, wifiOk ? 2 : 0, wifiOk ? PT_OK : PT_BAD);
 
-  // Hashrate 
-  render.setFontSize(35);
-  render.setCursor(19, 118);
-  render.setFontColor(TFT_BLACK);
-  render.rdrawString(data.currentHashRate.c_str(), 118, 114-90, TFT_BLACK);
-  
-  // Push prepared background to screen
-  background.pushSprite(0, 90);
-  
-  // Delete sprite to free the memory heap
-  background.deleteSprite();  
+  // ---- Pool ----
+  ptValue(getActivePoolAddress() + ":" + String(getActivePoolPort()), 52, 175, 264);
+  ptValue(poolIdx == 0 ? String("MAIN") : "BACKUP " + String(poolIdx), 52, 192, 84, poolIdx == 0 ? PT_OK : PT_C_STAT);
+  if (poolOk) ptValue("<-> connected", 140, 192, 150, PT_OK);
+  else        ptValue("-x- disconnected", 140, 192, 150, PT_BAD);
+  ptValue(poolStats, 52, 209, 264, 0xDEFB);
+  ptFace(tft, 41, 183, 6, poolOk ? 2 : 0, poolOk ? PT_OK : PT_BAD);
 
-  Serial.printf(">>> Completed %s share(s), %s Khashes, avg. hashrate %s KH/s\n",
-                data.completedShares.c_str(), data.totalKHashes.c_str(), data.currentHashRate.c_str()); 
-   
+  tft.setTextPadding(0);
+
+  static unsigned long lastLog = 0;
+  if (lastLog == 0 || millis() - lastLog >= PT_LOG_ms) {
+    lastLog = millis() | 1;
+    Serial.printf(">>> [%lu ms] Completed %s share(s), %s Khashes, avg. hashrate %s KH/s\n", millis(),
+                  data.completedShares.c_str(), data.totalKHashes.c_str(), data.currentHashRate.c_str());
+  }
+
   #ifdef DEBUG_MEMORY
     // Print heap
     printheap();
@@ -525,6 +802,10 @@ void esp32_2432S028R_SetupScreen(void)
 
 void esp32_2432S028R_AnimateCurrentScreen(unsigned long frame)
 {
+  // Called every ~100 ms: animate the main screen at ~5 frames per second
+  if (currentDisplayDriver->current_cyclic_screen != 0 || hasChangedScreen) return;
+  if (frame % 2) return;
+  ptDrawAnim();
 }
 
 // Variables para controlar el parpadeo con millis()
@@ -535,6 +816,7 @@ char currentScreen = 0;
 void esp32_2432S028R_DoLedStuff(unsigned long frame)
 {
   unsigned long currentMillis = millis();    
+#ifdef CYD_TOUCH_NAV
   // / Check the touch coordinates 110x185 210x240
   if (currentMillis - previousTouchMillis >= 500)
     { 
@@ -565,6 +847,7 @@ void esp32_2432S028R_DoLedStuff(unsigned long frame)
       }
       previousTouchMillis = currentMillis;
     }
+#endif // CYD_TOUCH_NAV
 
     if (currentScreen != currentDisplayDriver->current_cyclic_screen) hasChangedScreen ^= true;
     currentScreen = currentDisplayDriver->current_cyclic_screen;

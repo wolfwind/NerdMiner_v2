@@ -62,7 +62,7 @@ bool tx_mining_subscribe(WiFiClient& client, mining_subscribe& mSubscribe)
     #endif
     
     Serial.printf("[WORKER] ==> Mining subscribe\n");
-    Serial.print("  Sending  : "); Serial.println(payload);
+    VLOG(Serial.print("  Sending  : "); Serial.println(payload));
     client.print(payload);
     
     vTaskDelay(200 / portTICK_PERIOD_MS); //Small delay
@@ -88,7 +88,7 @@ bool tx_mining_subscribe(WiFiClient& client, mining_subscribe& mSubscribe)
 bool parse_mining_subscribe(String line, mining_subscribe& mSubscribe)
 {
     if(!verifyPayload(&line)) return false;
-    Serial.print("  Receiving: "); Serial.println(line);
+    VLOG(Serial.print("  Receiving: "); Serial.println(line));
    
     DeserializationError error = deserializeJson(doc, line);
 
@@ -126,7 +126,7 @@ bool tx_mining_auth(WiFiClient& client, const char * user, const char * pass)
       user, pass, id);
     
     Serial.printf("[WORKER] ==> Autorize work\n");
-    Serial.print("  Sending  : "); Serial.println(payload);
+    VLOG(Serial.print("  Sending  : "); Serial.println(payload));
     client.print(payload);
 
     vTaskDelay(200 / portTICK_PERIOD_MS); //Small delay
@@ -141,7 +141,7 @@ bool tx_mining_auth(WiFiClient& client, const char * user, const char * pass)
 stratum_method parse_mining_method(String line)
 {
     if(!verifyPayload(&line)) return STRATUM_PARSE_ERROR;
-    Serial.print("  Receiving: "); Serial.println(line);
+    VLOG(Serial.print("  Receiving: "); Serial.println(line));
     
     DeserializationError error = deserializeJson(doc, line);
 
@@ -167,7 +167,7 @@ stratum_method parse_mining_method(String line)
 
 bool parse_mining_notify(String line, mining_job& mJob)
 {
-    Serial.println("    Parsing Method [MINING NOTIFY]");
+    VLOG(Serial.println("    Parsing Method [MINING NOTIFY]"));
     if(!verifyPayload(&line)) return false;
    
     DeserializationError error = deserializeJson(doc, line);
@@ -220,7 +220,7 @@ bool tx_mining_submit(WiFiClient& client, mining_subscribe mWorker, mining_job m
         mJob.ntime.c_str(),
         String(nonce, HEX).c_str()
         );
-    Serial.print("  Sending  : "); Serial.print(payload);
+    VLOG(Serial.print("  Sending  : "); Serial.print(payload));
     client.print(payload);
     //Serial.print("  Receiving: "); Serial.println(client.readStringUntil('\n'));
 
@@ -229,7 +229,7 @@ bool tx_mining_submit(WiFiClient& client, mining_subscribe mWorker, mining_job m
 
 bool parse_mining_set_difficulty(String line, double& difficulty)
 {
-    Serial.println("    Parsing Method [SET DIFFICULTY]");
+    VLOG(Serial.println("    Parsing Method [SET DIFFICULTY]"));
     if(!verifyPayload(&line)) return false;
    
     DeserializationError error = deserializeJson(doc, line);
@@ -237,7 +237,7 @@ bool parse_mining_set_difficulty(String line, double& difficulty)
     if (error) return false;
     if (!doc.containsKey("params")) return false;
 
-    Serial.print("    difficulty: "); Serial.println((double)doc["params"][0],12);
+    VLOG(Serial.print("    difficulty: "); Serial.println((double)doc["params"][0],12));
     difficulty = (double)doc["params"][0];
 
     return true;
@@ -250,7 +250,7 @@ bool tx_suggest_difficulty(WiFiClient& client, double difficulty)
     id = getNextId(id);
     sprintf(payload, "{\"id\":%d,\"method\":\"mining.suggest_difficulty\",\"params\":[%.10g]}\n", id, difficulty);
     
-    Serial.print("  Sending  : "); Serial.print(payload);
+    VLOG(Serial.print("  Sending  : "); Serial.print(payload));
     return client.print(payload);
 
 }

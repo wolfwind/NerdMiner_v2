@@ -74,31 +74,128 @@ int saveIntervals[7] = {5 * 60, 15 * 60, 30 * 60, 1 * 3600, 3 * 3600, 6 * 3600, 
 int saveIntervalsSize = sizeof(saveIntervals)/sizeof(saveIntervals[0]);
 int currentIntervalIndex = 0;
 
-bool checkPoolConnection(void) {
-  
-  if (client.connected()) {
-    return true;
-  }
-  
-  isMinerSuscribed = false;
+//---------------- Pool failover ----------------
+// Pool 0 is the configured main pool, 1..POOL_BACKUP_COUNT are the backups.
+// After POOL_FAILS_BEFORE_SWITCH failed connections (or POOL_STALLS_BEFORE_SWITCH
+// stalled sessions) the miner moves to the next usable pool, wrapping around.
+// While on a backup, the main pool is probed every PRIMARY_RETRY_ms.
+#define POOL_COUNT                (1 + POOL_BACKUP_COUNT)
+#define POOL_FAILS_BEFORE_SWITCH  3
+#define POOL_STALLS_BEFORE_SWITCH 2
+#define PRIMARY_RETRY_ms          (30UL * 60UL * 1000UL)
+#define PRIMARY_PROBE_TIMEOUT_ms  3000
 
-  Serial.println("Client not connected, trying to connect..."); 
-  
+extern unsigned long mPoolUpdate;
+static uint8_t activePool = 0;
+static uint8_t poolFails = 0;
+static uint8_t poolStalls = 0;
+static unsigned long lastPrimaryProbe = 0;
+static unsigned long lastPoolSwitch = 0;   //millis() of last failover, 0 = never
+static volatile bool poolConnected = false; //TCP link to the active pool, for the display
+
+static const String& poolHost(uint8_t idx) {
+  return idx == 0 ? Settings.PoolAddress : Settings.PoolAddressBk[idx - 1];
+}
+
+static int poolPort(uint8_t idx) {
+  return idx == 0 ? Settings.PoolPort : Settings.PoolPortBk[idx - 1];
+}
+
+static bool poolUsable(uint8_t idx) {
+  return poolHost(idx).length() > 0 && poolPort(idx) > 0;
+}
+
+String getActivePoolAddress(void) { return poolHost(activePool); }
+int getActivePoolPort(void) { return poolPort(activePool); }
+
+static void switchPool(uint8_t next) {
+  activePool = next;
+  poolFails = 0;
+  poolStalls = 0;
+  serverIP = IPAddress(1,1,1,1); //Force DNS resolution of the new pool
+  lastPrimaryProbe = millis();
+  lastPoolSwitch = millis() | 1;
+  poolConnected = false;
+  mPoolUpdate = 0; //Refresh pool stats on screen from the new pool
+  Serial.printf("[POOL] Now using pool #%d: %s:%d\n", activePool, poolHost(activePool).c_str(), poolPort(activePool));
+}
+
+static void switchToNextPool(void) {
+  for (uint8_t i = 1; i < POOL_COUNT; i++) {
+    uint8_t next = (activePool + i) % POOL_COUNT;
+    if (poolUsable(next)) { switchPool(next); return; }
+  }
+  //No other usable pool, keep retrying the current one
+  poolFails = 0;
+  poolStalls = 0;
+}
+
+//Called when the socket is alive but the pool sends no work
+static void reportPoolStall(void) {
+  if (++poolStalls >= POOL_STALLS_BEFORE_SWITCH) {
+    Serial.println("[POOL] " + poolHost(activePool) + " is not sending work");
+    switchToNextPool();
+  }
+}
+
+bool checkPoolConnection(void) {
+
+  if (client.connected()) {
+    poolConnected = true;
+    if (activePool == 0) return true;
+    if (millis() - lastPrimaryProbe < PRIMARY_RETRY_ms) return true;
+
+    //Running on a backup: check if the main pool is reachable again
+    lastPrimaryProbe = millis();
+    WiFiClient probe;
+    bool primaryUp = poolUsable(0) && probe.connect(Settings.PoolAddress.c_str(), Settings.PoolPort, PRIMARY_PROBE_TIMEOUT_ms);
+    probe.stop();
+    if (!primaryUp) {
+      Serial.println("[POOL] Main pool still unreachable, staying on " + poolHost(activePool));
+      return true;
+    }
+    Serial.println("[POOL] Main pool is reachable again");
+    client.stop();
+    isMinerSuscribed = false;
+    switchPool(0);
+    return false; //Caller stops current jobs and reconnects on next loop
+  }
+
+  isMinerSuscribed = false;
+  poolConnected = false;
+
+  Serial.println("Client not connected, trying to connect to " + poolHost(activePool));
+
   //Resolve first time pool DNS and save IP
   if(serverIP == IPAddress(1,1,1,1)) {
-    WiFi.hostByName(Settings.PoolAddress.c_str(), serverIP);
-    Serial.printf("Resolved DNS and save ip (first time) got: %s\n", serverIP.toString());
+    WiFi.hostByName(poolHost(activePool).c_str(), serverIP);
+    Serial.printf("Resolved DNS and save ip (first time) got: %s\n", serverIP.toString().c_str());
   }
 
   //Try connecting pool IP
-  if (!client.connect(serverIP, Settings.PoolPort)) {
-    Serial.println("Imposible to connect to : " + Settings.PoolAddress);
-    WiFi.hostByName(Settings.PoolAddress.c_str(), serverIP);
-    Serial.printf("Resolved DNS got: %s\n", serverIP.toString());
+  if (!client.connect(serverIP, poolPort(activePool))) {
+    Serial.println("Imposible to connect to : " + poolHost(activePool));
+    if (++poolFails >= POOL_FAILS_BEFORE_SWITCH) {
+      switchToNextPool();
+    } else {
+      WiFi.hostByName(poolHost(activePool).c_str(), serverIP);
+      Serial.printf("Resolved DNS got: %s\n", serverIP.toString().c_str());
+    }
     return false;
   }
 
+  poolFails = 0;
+  poolConnected = true;
+  Serial.printf("[POOL] Connected to pool #%d: %s:%d\n", activePool, poolHost(activePool).c_str(), poolPort(activePool));
   return true;
+}
+
+//Status getters used by the display
+int getActivePoolIndex(void) { return activePool; }
+bool isPoolConnected(void) { return poolConnected; }
+bool isPoolSubscribed(void) { return isMinerSuscribed; }
+bool poolSwitchedRecently(unsigned long window_ms) {
+  return lastPoolSwitch != 0 && (millis() - lastPoolSwitch) < window_ms;
 }
 
 //Implements a socketKeepAlive function and 
@@ -119,7 +216,7 @@ bool checkPoolInactivity(unsigned int keepAliveTime, unsigned long inactivityTim
     if ( time_now > mLastTXtoPool + keepAliveTime)
     {
       mLastTXtoPool = time_now;
-      Serial.println("  Sending  : KeepAlive suggest_difficulty");
+      VLOG(Serial.println("  Sending  : KeepAlive suggest_difficulty"));
       //if (client.print("{}\n") == 0) {
       tx_suggest_difficulty(client, DEFAULT_DIFFICULTY);
       /*if(tx_suggest_difficulty(client, DEFAULT_DIFFICULTY)){
@@ -136,6 +233,7 @@ bool checkPoolInactivity(unsigned int keepAliveTime, unsigned long inactivityTim
     }
 
   mStart0Hashrate = 0;
+  poolStalls = 0; //Hashing again, so the pool is delivering work
   return false;
 }
 
@@ -160,6 +258,9 @@ struct JobResult
 };
 
 static std::mutex s_job_mutex;
+// Nonces tried by each kind of worker, for the [STAT] log line (wraps, use deltas)
+static volatile uint32_t s_sw_nonces = 0;
+static volatile uint32_t s_hw_nonces = 0;
 std::list<std::shared_ptr<JobRequest>> s_job_request_list_sw;
 #ifdef HARDWARE_SHA265
 std::list<std::shared_ptr<JobRequest>> s_job_request_list_hw;
@@ -264,9 +365,9 @@ void runStratumWorker(void *name) {
 
     if(!checkPoolConnection()){
       //If server is not reachable add random delay for connection retries
-      //Generate value between 1 and 60 secs
+      //Generate value between 5 and 14 secs (short, so failover to a backup pool is quick)
       MiningJobStop(job_pool, s_submition_map);
-      vTaskDelay(((1 + rand() % 60) * 1000) / portTICK_PERIOD_MS);
+      vTaskDelay(((5 + rand() % 10) * 1000) / portTICK_PERIOD_MS);
       continue;
     }
 
@@ -304,7 +405,8 @@ void runStratumWorker(void *name) {
       client.stop();
       isMinerSuscribed=false;
       MiningJobStop(job_pool, s_submition_map);
-      continue; 
+      reportPoolStall();
+      continue;
     }
 
     {
@@ -316,6 +418,7 @@ void runStratumWorker(void *name) {
         client.stop();
         isMinerSuscribed=false;
         MiningJobStop(job_pool, s_submition_map);
+        reportPoolStall();
         continue;
       }
     }
@@ -556,12 +659,13 @@ void runStratumWorker(void *name) {
           break;
         unsigned long sumbit_id = 0;
         tx_mining_submit(client, mWorker, mJob, res->nonce, sumbit_id);
-        Serial.print("   - Current diff share: "); Serial.println(res->difficulty,12);
-        Serial.print("   - Current pool diff : "); Serial.println(currentPoolDifficulty,12);
+        Serial.printf("[SHARE] submitted, diff %.6f (pool diff %.6f)\n", res->difficulty, currentPoolDifficulty);
+        #ifdef VERBOSE_STRATUM_LOG
         Serial.print("   - TX SHARE: ");
         for (size_t i = 0; i < 32; i++)
             Serial.printf("%02x", res->hash[i]);
         Serial.println("");
+        #endif
         mLastTXtoPool = millis();
 
         std::shared_ptr<Submition> submition = std::make_shared<Submition>();
@@ -637,6 +741,7 @@ void minerWorkerSw(void * task_id)
           break;
         }
       }
+      s_sw_nonces += result->nonce_count;
     } else
       vTaskDelay(2 / portTICK_PERIOD_MS);
 
@@ -902,8 +1007,24 @@ void minerWorkerHw(void * task_id)
 
 #if defined(CONFIG_IDF_TARGET_ESP32)
 
+// Set on chip revision 3+, where DPORT registers can be read without the
+// SDK's protection sequence (see nerd_sha_detect_direct_read)
+static bool s_sha_direct_busy_read = false;
+
 static inline bool nerd_sha_ll_read_digest_swap_if(void* ptr)
 {
+  if (s_sha_direct_busy_read)
+  {
+    // Revision 3+: plain reads, no need to mask interrupts around them
+    volatile uint32_t *text = (volatile uint32_t *)(SHA_TEXT_BASE);
+    uint32_t fin = text[7];
+    if ( (uint32_t)(fin & 0xFFFF) != 0)
+      return false;
+    ((uint32_t*)ptr)[7] = __builtin_bswap32(fin);
+    for (int i = 0; i < 7; ++i)
+      ((uint32_t*)ptr)[i] = __builtin_bswap32(text[i]);
+    return true;
+  }
   DPORT_INTERRUPT_DISABLE();
   uint32_t fin = DPORT_SEQUENCE_REG_READ(SHA_TEXT_BASE + 7 * 4);
   if ( (uint32_t)(fin & 0xFFFF) != 0)
@@ -937,10 +1058,33 @@ static inline void nerd_sha_ll_read_digest(void* ptr)
   DPORT_INTERRUPT_RESTORE();
 }
 
+// ESP32 silicon before revision 3 can return a wrong value when a DPORT register
+// is read, so the SDK wraps every DPORT read in a protected sequence. Revision 3
+// chips (ESP32-D0WD-V3 ...) fixed that in hardware, but the Arduino SDK is built
+// for revision 0 and still pays for the wrapper. The busy flag is polled several
+// times per nonce, so on revision 3+ it is read directly.
+
+static void nerd_sha_detect_direct_read()
+{
+    uint32_t rev = ESP.getChipRevision();          // 3 or 301 style, depending on SDK
+    uint32_t major = rev >= 100 ? rev / 100 : rev;
+    s_sha_direct_busy_read = (major >= 3);
+    Serial.printf("[MINER] Chip revision %u -> SHA busy flag read: %s\n", rev,
+                  s_sha_direct_busy_read ? "direct" : "DPORT workaround");
+}
+
 static inline void nerd_sha_hal_wait_idle()
 {
-    while (DPORT_REG_READ(SHA_256_BUSY_REG))
-    {}
+    if (s_sha_direct_busy_read)
+    {
+        while (*(volatile uint32_t *)(SHA_256_BUSY_REG))
+        {}
+    }
+    else
+    {
+        while (DPORT_REG_READ(SHA_256_BUSY_REG))
+        {}
+    }
 }
 
 static inline void nerd_sha_ll_fill_text_block_sha256(const void *input_text)
@@ -1033,6 +1177,7 @@ void minerWorkerHw(void * task_id)
 {
   unsigned int miner_id = (uint32_t)task_id;
   Serial.printf("[MINER] %d Started minerWorkerHwEsp32D Task!\n", miner_id);
+  nerd_sha_detect_direct_read();
 
   std::shared_ptr<JobRequest> job;
   std::shared_ptr<JobResult> result;
@@ -1113,6 +1258,7 @@ void minerWorkerHw(void * task_id)
           break;
         }
       }
+      s_hw_nonces += result->nonce_count;
       esp_sha_unlock_engine(SHA2_256);
     } else
       vTaskDelay(2 / portTICK_PERIOD_MS);
@@ -1142,7 +1288,7 @@ void restoreStat() {
   size_t required_size = sizeof(double);
   nvs_get_blob(stat_handle, "best_diff", &best_diff, &required_size);
   nvs_get_u32(stat_handle, "Mhashes", &Mhashes);
-  uint32_t nv_shares, nv_valids;
+  uint32_t nv_shares = 0, nv_valids = 0;
   nvs_get_u32(stat_handle, "shares", &nv_shares);
   nvs_get_u32(stat_handle, "valids", &nv_valids);
   shares = nv_shares;
@@ -1159,9 +1305,15 @@ void restoreStat() {
   crc = crc32_add(crc, &upTime, sizeof(upTime));
   crc = crc32_finish(crc);
 
-  uint32_t nv_crc;
-  nvs_get_u32(stat_handle, "crc32", &nv_crc);
-  if (nv_crc != crc)
+  uint32_t nv_crc = 0;
+  esp_err_t crc_ret = nvs_get_u32(stat_handle, "crc32", &nv_crc);
+  if (crc_ret == ESP_ERR_NVS_NOT_FOUND)
+  {
+    //Stats saved by an older firmware that stored no checksum: keep them,
+    //the checksum is added on the next save
+    Serial.printf("[MONITOR] Legacy stats without crc32 found, keeping them\n");
+  }
+  else if (nv_crc != crc)
   {
     best_diff = 0.0;
     Mhashes = 0;
@@ -1259,6 +1411,11 @@ void runMonitor(void *name)
       #endif
 
       seconds_elapsed++;
+
+      // Split of the work between the hardware and the software miner
+      static uint32_t statTicks = 0;
+      if (++statTicks % 30 == 0)
+        Serial.printf("[STAT] %lu ms hw_nonces=%u sw_nonces=%u\n", millis(), (uint32_t)s_hw_nonces, (uint32_t)s_sw_nonces);
 
       if(seconds_elapsed % (saveIntervals[currentIntervalIndex]) == 0){
         saveStat();

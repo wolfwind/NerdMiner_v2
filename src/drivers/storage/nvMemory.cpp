@@ -28,9 +28,13 @@ bool nvMemory::saveConfig(TSettings* Settings)
         Serial.println(F("SPIFS: Saving configuration."));
 
         // Create a JSON document
-        StaticJsonDocument<512> json;
+        StaticJsonDocument<1024> json;
         json[JSON_SPIFFS_KEY_POOLURL] = Settings->PoolAddress;
         json[JSON_SPIFFS_KEY_POOLPORT] = Settings->PoolPort;
+        json[JSON_SPIFFS_KEY_POOLURL_BK1] = Settings->PoolAddressBk[0];
+        json[JSON_SPIFFS_KEY_POOLPORT_BK1] = Settings->PoolPortBk[0];
+        json[JSON_SPIFFS_KEY_POOLURL_BK2] = Settings->PoolAddressBk[1];
+        json[JSON_SPIFFS_KEY_POOLPORT_BK2] = Settings->PoolPortBk[1];
         json[JSON_SPIFFS_KEY_POOLPASS] = Settings->PoolPassword;
         json[JSON_SPIFFS_KEY_WALLETID] = Settings->BtcWallet;
         json[JSON_SPIFFS_KEY_TIMEZONE] = Settings->Timezone;
@@ -83,7 +87,7 @@ bool nvMemory::loadConfig(TSettings* Settings)
             if (configFile)
             {
                 Serial.println("SPIFS: Loading config file");
-                StaticJsonDocument<512> json;
+                StaticJsonDocument<1024> json;
                 DeserializationError error = deserializeJson(json, configFile);
                 configFile.close();
                 serializeJsonPretty(json, Serial);
@@ -95,6 +99,15 @@ bool nvMemory::loadConfig(TSettings* Settings)
                     strcpy(Settings->BtcWallet, json[JSON_SPIFFS_KEY_WALLETID] | Settings->BtcWallet);
                     if (json.containsKey(JSON_SPIFFS_KEY_POOLPORT))
                         Settings->PoolPort = json[JSON_SPIFFS_KEY_POOLPORT].as<int>();
+                    // Failover pools: keys missing in configs written by older firmware -> keep defaults
+                    if (json.containsKey(JSON_SPIFFS_KEY_POOLURL_BK1))
+                        Settings->PoolAddressBk[0] = json[JSON_SPIFFS_KEY_POOLURL_BK1].as<String>();
+                    if (json.containsKey(JSON_SPIFFS_KEY_POOLPORT_BK1))
+                        Settings->PoolPortBk[0] = json[JSON_SPIFFS_KEY_POOLPORT_BK1].as<int>();
+                    if (json.containsKey(JSON_SPIFFS_KEY_POOLURL_BK2))
+                        Settings->PoolAddressBk[1] = json[JSON_SPIFFS_KEY_POOLURL_BK2].as<String>();
+                    if (json.containsKey(JSON_SPIFFS_KEY_POOLPORT_BK2))
+                        Settings->PoolPortBk[1] = json[JSON_SPIFFS_KEY_POOLPORT_BK2].as<int>();
                     if (json.containsKey(JSON_SPIFFS_KEY_TIMEZONE))
                         Settings->Timezone = json[JSON_SPIFFS_KEY_TIMEZONE].as<int>();
                     if (json.containsKey(JSON_SPIFFS_KEY_STATS2NV))

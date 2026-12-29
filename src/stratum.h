@@ -1,6 +1,14 @@
 #ifndef STRATUM_API_H
 #define STRATUM_API_H
 
+
+// Per-message stratum logging is costly at 115200 baud (a mining.notify line is ~2KB).
+// Build with -DVERBOSE_STRATUM_LOG to get it back.
+#ifdef VERBOSE_STRATUM_LOG
+#define VLOG(...) do { __VA_ARGS__; } while (0)
+#else
+#define VLOG(...) do { } while (0)
+#endif
 #include "cJSON.h"
 #include <stdint.h>
 #include <Arduino.h>

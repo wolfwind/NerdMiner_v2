@@ -28,6 +28,14 @@ String printLocalTime(void);
 
 void resetStat();
 
+// Pool currently in use (main pool or one of the failover pools)
+String getActivePoolAddress(void);
+int getActivePoolPort(void);
+int getActivePoolIndex(void);   // 0 = main pool, 1.. = backup pools
+bool isPoolConnected(void);
+bool isPoolSubscribed(void);
+bool poolSwitchedRecently(unsigned long window_ms);
+
 typedef struct{
   uint8_t bytearray_target[32];
   uint8_t bytearray_pooltarget[32];
